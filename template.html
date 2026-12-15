@@ -27,6 +27,8 @@ main{max-width:1280px;margin:0 auto;padding:24px 20px 40px}
 label.filebtn{display:inline-flex;align-items:center;gap:6px;background:var(--soft);color:var(--brand);border:1px dashed #b8c4f0;border-radius:8px;padding:9px 14px;cursor:pointer;font-weight:600}
 label.filebtn:hover{background:#e4e9ff}
 .fname{max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
+.sheet-sel{min-width:180px;padding:9px 10px;border:1px solid var(--line);border-radius:8px;font-size:13px;background:#fff;color:var(--ink)}
+.sheet-sel:disabled{opacity:.5;cursor:not-allowed}
 .cards{display:grid;grid-template-columns:repeat(5,1fr);gap:14px;margin:18px 0}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 20px;box-shadow:0 1px 3px rgba(17,24,39,.05)}
 .card .num{font-size:30px;font-weight:800;line-height:1.1}
@@ -99,12 +101,20 @@ footer{margin-top:18px;color:var(--muted);font-size:12px;line-height:1.7}
       <input type="file" id="fBug" accept=".xlsx,.xls,.csv" hidden>
       <span class="fname" id="fnBug">未加载，请上传</span>
     </div>
+    <div class="filebox">
+      <b>3.</b>
+      <label style="font-size:13px;color:var(--muted)">分析 Sheet</label>
+      <select class="sheet-sel" id="sheetSel" disabled>
+        <option value="">未加载</option>
+      </select>
+      <span class="fname" id="sheetInfo"></span>
+    </div>
     <div style="flex:1"></div>
     <span style="color:var(--muted);font-size:12px">支持 .xlsx / .xls / .csv，自动识别“组件”列</span>
   </section>
 
   <div id="emptyBanner" style="display:block;background:#fffbeb;border:1px solid #fde68a;color:#92400e;border-radius:12px;padding:14px 18px;margin-top:18px;font-size:14px">
-  <b>提示：</b>组件字典已内置《组件对应模块明细》。请点击上方「请输入BUGlist」上传 BUG 表，即可统计各组件 BUG 数量及各模块“严重+紧急”数量。
+  <b>提示：</b>组件字典已内置《组件对应模块明细》。请点击上方「请输入BUGlist」上传 BUG 表（支持多 Sheet），即可统计各组件 BUG 数量及各模块“严重+紧急”数量。
 </div>
 <section class="cards">
     <div class="card"><div class="num c1" id="kTotal">-</div><div class="lbl">BUG 记录总数</div></div>
@@ -144,7 +154,7 @@ footer{margin-top:18px;color:var(--muted);font-size:12px;line-height:1.7}
   </section>
 
   <footer>
-    使用说明：组件字典已内置《组件对应模块明细》；请上传《1015BUG遗留》文件后统计。
+    使用说明：组件字典已内置《组件对应模块明细》；请上传含一个或多个 Sheet 的 BUG 表，系统会自动识别每个包含“组件”列的 Sheet，并可在「分析 Sheet」中切换查看；导出 Excel 时按各 Sheet 名称分别生成并统计。
     统计口径：① 以明细文件的“组件”列为标准字典，对 BUG 表 M 列“组件”字段计数；
     ② 一条记录关联多个组件（如“APP-安卓, BSP-NFC”）时按逗号拆分分别计入，故“组件计数合计”可能大于 BUG 记录总数；
     ③ 占比 = 该组件/模块 BUG 数量 ÷ BUG 记录总数。
@@ -167,6 +177,8 @@ let mappingMap = Object.assign({}, MAPPING_MAP);
 let bugRecords = BUG_RECORDS.slice();
 let bugHeaders = [];
 let bugDetails = [];
+let bugDatasets = [];
+let activeSheet = '';
 let stats = null;
 let currentTab = 'comp';
 let sortKey = 'bugCount';
@@ -185,6 +197,72 @@ function splitTokens(s){
     .split(',')
     .map(x=>x.trim())
     .filter(Boolean);
+}
+
+function safeSheetName(name){
+  let n = String(name==null?'':name).replace(/[\\\/\?\*\[\]:]/g,'_').trim();
+  if(!n) n = 'Sheet';
+  return n.slice(0,26);
+}
+
+function parseBugSheet(ws, name){
+  const rows = XLSX.utils.sheet_to_json(ws, {header:1, defval:''});
+  if(!rows || rows.length===0) return null;
+  const header = rows[0].map(String);
+  const idx = header.findIndex(h => h.trim()==='组件');
+  if(idx < 0) return null;
+  const pidx = header.findIndex(h => h.trim()==='优先级');
+  const kcol = header.findIndex(h => String(h||'').trim()==='关键字');
+  const linkByRow = {};
+  if(kcol >= 0 && ws['!ref']){
+    const range = XLSX.utils.decode_range(ws['!ref']);
+    for(let r = range.s.r + 1; r <= range.e.r; r++){
+      const cell = ws[XLSX.utils.encode_cell({r, c: kcol})];
+      if(cell && cell.l){
+        linkByRow[r] = { url: cell.l.Target || '', text: cell.l.display || '' };
+      }
+    }
+  }
+  const recs=[], details=[];
+  for(let i=1;i<rows.length;i++){
+    const v = String(rows[i][idx]||'').trim();
+    if(!v) continue;
+    recs.push({comp:v, priority: pidx>=0 ? String(rows[i][pidx]||'').trim() : ''});
+    details.push({comp:v, priority: pidx>=0 ? String(rows[i][pidx]||'').trim() : '', row: rows[i].slice(), link: linkByRow[i] || null});
+  }
+  return {name: name, headers: header, records: recs, details: details};
+}
+
+function populateSheetSelector(){
+  const sel = document.getElementById('sheetSel');
+  sel.innerHTML = '';
+  bugDatasets.forEach((ds, i) => {
+    const opt = document.createElement('option');
+    opt.value = String(i);
+    opt.textContent = ds.name;
+    sel.appendChild(opt);
+  });
+  sel.disabled = bugDatasets.length === 0;
+  document.getElementById('sheetInfo').textContent = bugDatasets.length ? `共 ${bugDatasets.length} 个 Sheet` : '';
+  if(bugDatasets.length){
+    sel.value = '0';
+    activeSheet = '0';
+  } else {
+    sel.value = '';
+    activeSheet = '';
+  }
+}
+
+function applyActiveSheet(){
+  const i = parseInt(activeSheet, 10);
+  const ds = bugDatasets[i];
+  if(!ds){
+    bugHeaders = []; bugRecords = []; bugDetails = [];
+    return;
+  }
+  bugHeaders = ds.headers;
+  bugRecords = ds.records;
+  bugDetails = ds.details;
 }
 
 function computeStats(order, map, bugRecords){
@@ -295,7 +373,7 @@ function renderBarChart(id, names, values, unit){
 }
 
 const DETAIL_COLS = [
-  {h:'关键字'},{h:'概要'},{h:'优先级'},{h:'状态'},{h:'组件'},{h:'报告人'},{h:'经办人'},{h:'创建日期'}
+  {h:'关键字'},{h:'概要'},{h:'优先级'},{h:'Reproduce Probability'},{h:'状态'},{h:'组件'},{h:'报告人'},{h:'经办人'},{h:'创建日期'}
 ];
 
 function fmtCell(h, v){
@@ -456,17 +534,36 @@ function bindSort(){
 
 function esc(s){ return String(s).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 
-function exportExcel(){
-  if(!stats){ return; }
-  const modRows = stats.modules.map((m,i)=>[i+1, m.module, m.componentCount, m.bugCount, m.severeUrgent||0, fmtPct(m.bugCount)]);
-  const compRows = stats.components.map((c,i)=>[i+1, c.component, c.module, c.bugCount, fmtPct(c.bugCount)]);
-  const wb = XLSX.utils.book_new();
+function pctOf(total, v){
+  if(!total) return '0.00%';
+  return (v / total * 100).toFixed(2) + '%';
+}
+
+function makeSheetBase(name, used){
+  let base = safeSheetName(name);
+  let candidate = base;
+  let n = 2;
+  while(used.has(candidate)){ candidate = `${base}_${n++}`; }
+  used.add(candidate);
+  return candidate;
+}
+
+function appendDatasetSheets(wb, ds, base){
+  const saved = {bugRecords, bugHeaders, bugDetails, stats};
+  bugRecords = ds.records;
+  bugHeaders = ds.headers;
+  bugDetails = ds.details;
+  stats = computeStats(mappingOrder, mappingMap, bugRecords);
+
+  const modRows = stats.modules.map((m,i)=>[i+1, m.module, m.componentCount, m.bugCount, m.severeUrgent||0, pctOf(stats.overview.bugTotal, m.bugCount)]);
+  const compRows = stats.components.map((c,i)=>[i+1, c.component, c.module, c.bugCount, pctOf(stats.overview.bugTotal, c.bugCount)]);
   const ws1 = XLSX.utils.aoa_to_sheet([['#','模块','有 BUG 组件数','BUG 数量','严重+紧急','占比']].concat(modRows));
   const ws2 = XLSX.utils.aoa_to_sheet([['#','组件','模块','BUG 数量','占比']].concat(compRows));
   ws1['!cols'] = [{wch:5},{wch:18},{wch:14},{wch:12},{wch:12},{wch:10}];
   ws2['!cols'] = [{wch:5},{wch:22},{wch:14},{wch:12},{wch:10}];
+
   const detailRows = [];
-  if(bugHeaders.length){
+  if(ds.headers.length){
     const dc = DETAIL_COLS.map(c => ({label:c.h, idx: colIndex(c.h)}));
     buildGroupedDetails('').forEach(g => {
       g.list.forEach(d => {
@@ -481,17 +578,32 @@ function exportExcel(){
     });
   }
   const ws3 = XLSX.utils.aoa_to_sheet([['模块'].concat(DETAIL_COLS.map(c=>c.h))].concat(detailRows.map(r=>r.cells)));
-  // 关键字列（第 2 列，索引 1）设置为超链接
   detailRows.forEach((r, idx) => {
     if(!r.url) return;
     const addr = XLSX.utils.encode_cell({r: idx+1, c: 1});
     const cell = ws3[addr];
     if(cell) cell.l = { Target: r.url, TargetMode: 'External' };
   });
-  ws3['!cols'] = [{wch:12},{wch:16},{wch:50},{wch:8},{wch:10},{wch:22},{wch:10},{wch:10},{wch:18}];
-  XLSX.utils.book_append_sheet(wb, ws1, '模块汇总');
-  XLSX.utils.book_append_sheet(wb, ws2, '组件明细');
-  XLSX.utils.book_append_sheet(wb, ws3, '单子明细');
+  ws3['!cols'] = [{wch:12},{wch:16},{wch:50},{wch:8},{wch:22},{wch:10},{wch:22},{wch:10},{wch:10},{wch:18}];
+
+  XLSX.utils.book_append_sheet(wb, ws1, `${base}-模块汇总`);
+  XLSX.utils.book_append_sheet(wb, ws2, `${base}-组件明细`);
+  XLSX.utils.book_append_sheet(wb, ws3, `${base}-单子明细`);
+
+  bugRecords = saved.bugRecords;
+  bugHeaders = saved.bugHeaders;
+  bugDetails = saved.bugDetails;
+  stats = saved.stats;
+}
+
+function exportExcel(){
+  if(!bugDatasets.length){ alert('请先上传 BUG 表。'); return; }
+  const wb = XLSX.utils.book_new();
+  const used = new Set();
+  bugDatasets.forEach(ds => {
+    const base = makeSheetBase(ds.name, used);
+    appendDatasetSheets(wb, ds, base);
+  });
   const d = new Date();
   const stamp = d.getFullYear()+String(d.getMonth()+1).padStart(2,'0')+String(d.getDate()).padStart(2,'0');
   XLSX.writeFile(wb, `组件BUG统计_${stamp}.xlsx`);
@@ -524,35 +636,16 @@ function handleBugFile(file){
   reader.onload = e => {
     try{
       const wb = XLSX.read(new Uint8Array(e.target.result), {type:'array'});
-      const ws = wb.Sheets[wb.SheetNames[0]];
-      const rows = XLSX.utils.sheet_to_json(ws, {header:1, defval:''});
-      if(rows.length===0){ alert('BUG 表为空。'); return; }
-      const header = rows[0].map(String);
-      let idx = header.findIndex(h => h.trim()==='组件');
-      if(idx < 0){ alert('未找到“组件”列，请确认表头包含“组件”。'); return; }
-      let pidx = header.findIndex(h => h.trim()==='优先级');
-      const kcol = header.findIndex(h => String(h||'').trim()==='关键字');
-      const linkByRow = {};
-      if(kcol >= 0 && ws['!ref']){
-        const range = XLSX.utils.decode_range(ws['!ref']);
-        for(let r = range.s.r + 1; r <= range.e.r; r++){
-          const cell = ws[XLSX.utils.encode_cell({r, c: kcol})];
-          if(cell && cell.l){
-            linkByRow[r] = { url: cell.l.Target || '', text: cell.l.display || '' };
-          }
-        }
-      }
-      const recs=[], details=[];
-      for(let i=1;i<rows.length;i++){
-        const v = String(rows[i][idx]||'').trim();
-        if(!v) continue;
-        recs.push({comp:v, priority: pidx>=0 ? String(rows[i][pidx]||'').trim() : ''});
-        details.push({comp:v, priority: pidx>=0 ? String(rows[i][pidx]||'').trim() : '', row: rows[i].slice(), link: linkByRow[i] || null});
-      }
-      bugHeaders = header;
-      bugRecords = recs;
-      bugDetails = details;
+      const datasets = [];
+      wb.SheetNames.forEach(name => {
+        const ds = parseBugSheet(wb.Sheets[name], name);
+        if(ds) datasets.push(ds);
+      });
+      if(datasets.length===0){ alert('未找到包含“组件”列的 Sheet，请确认表头包含“组件”。'); return; }
+      bugDatasets = datasets;
       document.getElementById('fnBug').textContent = file.name;
+      populateSheetSelector();
+      applyActiveSheet();
       setOnlyNonzero(true);
       refresh();
     }catch(err){ alert('解析 BUG 表失败：'+err.message); }
@@ -562,6 +655,11 @@ function handleBugFile(file){
 
 document.getElementById('fMapping').addEventListener('change', e=>{ if(e.target.files[0]) handleMappingFile(e.target.files[0]); });
 document.getElementById('fBug').addEventListener('change', e=>{ if(e.target.files[0]) handleBugFile(e.target.files[0]); });
+document.getElementById('sheetSel').addEventListener('change', e=>{
+  activeSheet = e.target.value;
+  applyActiveSheet();
+  refresh();
+});
 document.getElementById('btnExport').addEventListener('click', exportExcel);
 document.getElementById('btnReset').addEventListener('click', ()=>{
   mappingOrder = MAPPING_ORDER.slice();
@@ -569,8 +667,11 @@ document.getElementById('btnReset').addEventListener('click', ()=>{
   bugRecords = BUG_RECORDS.slice();
   bugHeaders = [];
   bugDetails = [];
+  bugDatasets = [];
+  activeSheet = '';
   document.getElementById('fnMapping').textContent = '已内置默认文件';
   document.getElementById('fnBug').textContent = '未加载，请上传';
+  populateSheetSelector();
   setOnlyNonzero(false);
   refresh();
 });
